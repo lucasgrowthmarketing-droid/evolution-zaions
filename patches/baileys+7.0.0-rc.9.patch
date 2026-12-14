@@ -38,3 +38,70 @@ index f2e2e10..b9d82c2 100644
      ws.on('CB:ack,class:message', (node) => {
          handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
      });
+diff --git a/node_modules/baileys/lib/Socket/socket.js b/node_modules/baileys/lib/Socket/socket.js
+index fe1aa7f..3ac20a3 100644
+--- a/node_modules/baileys/lib/Socket/socket.js
++++ b/node_modules/baileys/lib/Socket/socket.js
+@@ -679,6 +679,8 @@ export const makeSocket = (config) => {
+     ws.on('close', () => end(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed })));
+     // the server terminated the connection
+     ws.on('CB:xmlstreamend', () => end(new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed })));
++    // Re-renders the QR currently on screen; set while a pairing QR is live on this connection.
++    let refreshPairingQR;
+     // QR gen
+     ws.on('CB:iq,type:set,pair-device', async (stanza) => {
+         const iq = {
+@@ -694,7 +696,17 @@ export const makeSocket = (config) => {
+         const refNodes = getBinaryNodeChildren(pairDeviceNode, 'ref');
+         const noiseKeyB64 = Buffer.from(creds.noiseKey.public).toString('base64');
+         const identityKeyB64 = Buffer.from(creds.signedIdentityKey.public).toString('base64');
+-        const advB64 = creds.advSecretKey;
++        let currentRef;
++        // the adv secret is read per render: companion_reg_refresh rotates it while a QR is shown
++        const renderQR = (ref) => {
++            const qr = [ref, noiseKeyB64, identityKeyB64, creds.advSecretKey].join(',');
++            ev.emit('connection.update', { qr });
++        };
++        refreshPairingQR = () => {
++            if (currentRef && ws.isOpen) {
++                renderQR(currentRef);
++            }
++        };
+         let qrMs = qrTimeout || 60000; // time to let a QR live
+         const genPairQR = () => {
+             if (!ws.isOpen) {
+@@ -705,14 +717,31 @@ export const makeSocket = (config) => {
+                 end(new Boom('QR refs attempts ended', { statusCode: DisconnectReason.timedOut }));
+                 return;
+             }
+-            const ref = refNode.content.toString('utf-8');
+-            const qr = [ref, noiseKeyB64, identityKeyB64, advB64].join(',');
+-            ev.emit('connection.update', { qr });
++            currentRef = refNode.content.toString('utf-8');
++            renderQR(currentRef);
+             qrTimer = setTimeout(genPairQR, qrMs);
+             qrMs = qrTimeout || 20000; // shorter subsequent qrs
+         };
+         genPairQR();
+     });
++    // The server retires the registration material of an unpaired companion (WhatsApp, since
++    // 2026-07). WA Web answers by generating a new adv secret and re-rendering the QR from it; a
++    // client that only acks keeps showing a QR the phone refuses. Ported from Baileys 7.2.0.
++    ws.on('CB:notification,type:companion_reg_refresh', (node) => {
++        if (!getBinaryNodeChild(node, 'companion_reg_refresh') && !getBinaryNodeChild(node, 'pair-device-rotate-qr')) {
++            logger.warn({ attrs: node.attrs }, 'companion_reg_refresh without an expected child, ignoring');
++            return;
++        }
++        // a paired session, or a pending pairing-code link, is verified against the current secret
++        if (creds.me) {
++            logger.debug('ignoring companion_reg_refresh: pairing already completed or in progress');
++            return;
++        }
++        creds.advSecretKey = randomBytes(32).toString('base64');
++        ev.emit('creds.update', { advSecretKey: creds.advSecretKey });
++        logger.info('rotated adv secret on companion_reg_refresh');
++        refreshPairingQR?.();
++    });
+     // device paired for the first time
+     // if device pairs successfully, the server asks to restart the connection
+     ws.on('CB:iq,,pair-success', async (stanza) => {
